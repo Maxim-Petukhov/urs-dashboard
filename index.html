@@ -24004,10 +24004,10 @@ let DATA = {
     "cards": 113,
     "payments": 342,
     "total": 61582659.95,
-    "closed_total": 26928468.53,
-    "open_total": 34654191.42,
-    "closed_payments": 203,
-    "open_payments": 139,
+    "closed_total": 26938537.53,
+    "open_total": 34644122.42,
+    "closed_payments": 204,
+    "open_payments": 138,
     "dup_payments": 3,
     "vat22_payments": 245,
     "with_responsible": 96,
@@ -29249,9 +29249,9 @@ let DATA = {
       [
        "2026-10-09",
        10069.0,
+       1,
        0,
-       0,
-       "Запросить у Дарьи",
+       "в папке за 4 квартал 2026",
        1,
        "мро1уф1 Счет на оплату № 2610-451193-50038 от 09 октября 2026 года. В том числе НДС 22%, 1815.72 руб.",
        "мро1уф1"
@@ -29278,11 +29278,11 @@ let DATA = {
       ]
      ],
      "total": 17819.0,
-     "closed_total": 7750.0,
-     "open_total": 10069.0,
+     "closed_total": 17819.0,
+     "open_total": 0.0,
      "count": 3,
-     "closed_count": 2,
-     "open_count": 1,
+     "closed_count": 3,
+     "open_count": 0,
      "dup_count": 0,
      "vat22_count": 3,
      "vat22": true,
@@ -29951,6 +29951,10 @@ function normalizeState(raw) {
     : [];
   return {
     version: 2,
+    // «Надгробия» удалённых записей (t:задача, c:комментарий, r:возврат, k:ключ
+    // комментария платежа) — нужны сайту, чтобы при слиянии состояний удалённое
+    // не воскресало из старой копии другой вкладки.
+    tombstones: s.tombstones && typeof s.tombstones === 'object' ? s.tombstones : {},
     overrides: s.overrides && typeof s.overrides === 'object' ? s.overrides : {},
     comments,
     cardColors,
@@ -29970,6 +29974,7 @@ function normalizeState(raw) {
 function defaultState() {
   return {
     version: 2,
+    tombstones: {},
     overrides: {},
     comments: {},
     cardColors: {},
@@ -30161,6 +30166,71 @@ const expanded = new Set();
 let editing = null;
 let toastTimer = null;
 let lastFocused = null;
+
+// ── Слияние двух состояний (правки с сайта не должны теряться) ──
+// Коллекции объединяются по id; удалённое (tombstones) не воскресает;
+// поля-словари сливаются по ключам (локальное побеждает при прямом конфликте).
+function mergeStates(local, remote) {
+  local = local || {};
+  remote = remote || {};
+  const tomb = { ...(remote.tombstones || {}), ...(local.tombstones || {}) };
+  const alive = (prefix, id) => !tomb[prefix + ':' + id];
+
+  const mergePerCard = (a, b) => {
+    const out = {};
+    const keys = new Set([...Object.keys(b || {}), ...Object.keys(a || {})]);
+    for (const cid of keys) {
+      out[cid] = { ...(b && b[cid] || {}), ...(a && a[cid] || {}) };
+      for (const k of Object.keys(out[cid])) {
+        if (tomb['k:' + cid + '|' + k]) delete out[cid][k];
+      }
+      if (!Object.keys(out[cid]).length) delete out[cid];
+    }
+    return out;
+  };
+
+  const unionLists = (prefix, a, b) => {
+    const seen = new Set();
+    const out = [];
+    for (const x of [...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])]) {
+      if (!x || !x.id || seen.has(x.id) || !alive(prefix, x.id)) continue;
+      seen.add(x.id);
+      out.push(x);
+    }
+    return out;
+  };
+
+  const mergedComments = {};
+  const cKeys = new Set([...Object.keys(remote.comments || {}), ...Object.keys(local.comments || {})]);
+  for (const cid of cKeys) {
+    const list = unionLists('c', local.comments && local.comments[cid], remote.comments && remote.comments[cid]);
+    if (list.length) mergedComments[cid] = list;
+  }
+
+  const merged = {
+    version: 2,
+    tombstones: tomb,
+    overrides: { ...(remote.overrides || {}), ...(local.overrides || {}) },
+    comments: mergedComments,
+    cardColors: { ...(remote.cardColors || {}), ...(local.cardColors || {}) },
+    deletedCards: [...new Set([...(remote.deletedCards || []), ...(local.deletedCards || [])])],
+    paymentStatus: mergePerCard(local.paymentStatus, remote.paymentStatus),
+    paymentComments: mergePerCard(local.paymentComments, remote.paymentComments),
+    contacts: mergePerCard(local.contacts, remote.contacts),
+    tasks: unionLists('t', local.tasks, remote.tasks),
+    returns: unionLists('r', local.returns, remote.returns),
+    customCards: {
+      group: unionLists('c', local.customCards && local.customCards.group, remote.customCards && remote.customCards.group),
+      design: unionLists('c', local.customCards && local.customCards.design, remote.customCards && remote.customCards.design),
+    },
+  };
+  // удалённые вручную карточки не воскрешаем из старой копии другой вкладки
+  const deleted = new Set(merged.deletedCards.map(String));
+  for (const sec of ['group', 'design']) {
+    merged.customCards[sec] = merged.customCards[sec].filter(c => !deleted.has(String(c.id)));
+  }
+  return merged;
+}
 
 function saveState() {
   // Сайт-версия: правки сохраняются в общую базу (и в localStorage — как резерв).
@@ -30933,6 +31003,7 @@ function deleteComment(id, commentId) {
   if (!state.comments[id]) return;
   state.comments[id] = state.comments[id].filter(c => c.id !== commentId);
   if (!state.comments[id].length) delete state.comments[id];
+  tomb('c', commentId);
   saveState();
   render();
   showToast('Комментарий удалён');
@@ -31042,7 +31113,7 @@ function savePayComment(cardId, key) {
   }
   if (!state.paymentComments[cardId]) state.paymentComments[cardId] = {};
   if (text) state.paymentComments[cardId][key] = text;
-  else delete state.paymentComments[cardId][key];
+  else { delete state.paymentComments[cardId][key]; tomb('k', cardId + '|' + key); }
   if (!Object.keys(state.paymentComments[cardId]).length) delete state.paymentComments[cardId];
   editingPayComment = null;
   saveState();
@@ -31062,16 +31133,21 @@ function excelCommentFor(cardId, key) {
 // Автоочистка задач: выполненные удаляются спустя неделю после выполнения
 // (если их не вернули в активные — при повторном выполнении doneAt обновляется).
 const TASK_RETENTION_DAYS = 7;
+function tomb(kind, id) {
+  if (!state.tombstones) state.tombstones = {};
+  state.tombstones[kind + ':' + id] = 1;
+}
 function cleanupOldDoneTasks() {
   const cutoff = Date.now() - TASK_RETENTION_DAYS * 24 * 60 * 60 * 1000;
   const before = state.tasks.length;
-  state.tasks = state.tasks.filter(t => !(t.done && t.doneAt && new Date(t.doneAt).getTime() < cutoff));
-  const removed = before - state.tasks.length;
-  if (removed) {
+  const removed = state.tasks.filter(t => t.done && t.doneAt && new Date(t.doneAt).getTime() < cutoff);
+  removed.forEach(t => tomb('t', t.id));
+  state.tasks = state.tasks.filter(t => !removed.includes(t));
+  if (removed.length) {
     saveState();
-    showToast(`Автоудалено выполненных задач (старше ${TASK_RETENTION_DAYS} дней): ${removed}`);
+    showToast(`Автоудалено выполненных задач (старше ${TASK_RETENTION_DAYS} дней): ${removed.length}`);
   }
-  return removed > 0;
+  return removed.length > 0;
 }
 
 function cleanupDuplicatePaymentComments() {
@@ -31086,6 +31162,7 @@ function cleanupDuplicatePaymentComments() {
       if (!excel || manual[key] === undefined) return;
       if (String(manual[key]).trim() === excel) {
         delete manual[key];
+        tomb('k', card.id + '|' + key);
         changed = true;
         removed++;
       }
@@ -31188,6 +31265,7 @@ function deleteTask(taskId) {
   const before = state.tasks.length;
   state.tasks = state.tasks.filter(t => t.id !== taskId);
   if (state.tasks.length === before) return;
+  tomb('t', taskId);
   saveState();
   render();
   showToast('Задача удалена');
@@ -31378,6 +31456,7 @@ function markReturnDone(returnId, done) {
 function deleteReturn(returnId) {
   if (!confirm('Удалить карточку возврата?')) return;
   state.returns = state.returns.filter(x => x.id !== returnId);
+  tomb('r', returnId);
   saveState();
   render();
   showToast('Карточка возврата удалена');
@@ -32258,7 +32337,21 @@ async function siteStart() {
 
   siteSync = {
     canWrite: !!user,
-    save: (json) => dbMod.set(stateRef, json),
+    save: async (json) => {
+      // СЛИЯНИЕ вместо слепой перезаписи: если параллельная вкладка/устройство
+      // успело записать в базу свои правки, они сохраняются. Теряется только
+      // прямой конфликт в одном и том же поле (побеждает последняя правка).
+      try {
+        const snap = await dbMod.get(stateRef);
+        if (snap.exists()) {
+          const remoteRaw = snap.val();
+          const remote = typeof remoteRaw === 'string' ? JSON.parse(remoteRaw) : remoteRaw;
+          json = JSON.stringify(mergeStates(JSON.parse(json), remote));
+        }
+      } catch (e) { /* база недоступна — пишем как есть */ }
+      lastSavedJson = json;
+      await dbMod.set(stateRef, json);
+    },
   };
   SITE_GUEST = !user;
   document.body.classList.toggle('site-guest', SITE_GUEST);
